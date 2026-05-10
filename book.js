@@ -115,6 +115,18 @@ export function releaseDateForLastVisibleDay(targetDateValue, timeValue, current
   });
 }
 
+export function releasePlanForSelection(dateValue, timeValue, currentParts = getZonedParts(), now = new Date()) {
+  const bookingWindow = buildBookingWindow(currentParts);
+  const lastWindowDate = bookingWindow[bookingWindow.length - 1];
+  const isLastWindowDay = dateValue === lastWindowDate;
+  const releaseDate = releaseDateForLastVisibleDay(dateValue, timeValue, currentParts);
+  return {
+    isLastWindowDay,
+    releaseDate,
+    shouldWaitForRelease: isLastWindowDay && now.getTime() < releaseDate.getTime(),
+  };
+}
+
 export function buildBookingWindow(currentParts = getZonedParts()) {
   return Array.from({ length: BOOKING_WINDOW_DAYS }, (_, offset) =>
     dateKey(addDays(currentParts, offset)),
@@ -504,6 +516,15 @@ async function runBook(options) {
   await loadDotEnv();
   const dryRun = Boolean(options["dry-run"]);
   logStep(`Dry run: ${dryRun ? "yes" : "no"}.`);
+
+  const preOpenReleasePlan = releasePlanForSelection(dateValue, timeValue);
+  if (preOpenReleasePlan.shouldWaitForRelease) {
+    logStep(
+      `${dateValue} ${buildTimeLabel(timeValue)} is on the last booking day and should release at ${preOpenReleasePlan.releaseDate.toLocaleString()}.`,
+    );
+    await waitUntilLoginWindow(preOpenReleasePlan.releaseDate);
+  }
+
   const browser = await launchBrowser();
   const contextOptions = (await hasUsableStorageState()) ? { storageState: STORAGE_STATE } : {};
   logStep(
@@ -531,33 +552,33 @@ async function runBook(options) {
       }.`,
     );
 
-    const immediateResult = await tryCourtsOnPage(page, {
-      dateValue,
-      timeValue,
-      eligibleCourts,
-      dryRun,
-      silentNoAvailable: shouldWaitForRelease,
-    });
-
-    if (immediateResult.available || !shouldWaitForRelease) {
-      await browser.close();
-      return immediateResult;
-    }
-
     if (shouldWaitForRelease) {
-      logStep(
-        `${dateValue} ${timeValue} is the last visible booking day and no button is visible yet.`,
-      );
+      logStep(`${dateValue} ${buildTimeLabel(timeValue)} is not available yet; waiting for release polling.`);
+      const pollingPages = await setupPollingPages(context, {
+        dateValue,
+        eligibleCourts,
+      });
       await waitUntilReleaseWindow(releaseDate);
       const result = await pollCourtsUntilBooked(context, {
         dateValue,
         timeValue,
         eligibleCourts,
         dryRun,
+        pages: pollingPages,
       });
       await browser.close();
       return result;
     }
+
+    const immediateResult = await tryCourtsOnPage(page, {
+      dateValue,
+      timeValue,
+      eligibleCourts,
+      dryRun,
+    });
+
+    await browser.close();
+    return immediateResult;
   } catch (error) {
     await saveDiagnostic(page, "booking-error");
     await browser.close();
@@ -660,7 +681,7 @@ async function prepareBookingPage(page, context = page.context()) {
   logStep(`Page loaded: ${page.url()}. Opening tennis booking if needed.`);
   await openTennisBooking(page);
 
-  if (!(await isOnBookingPage(page))) {
+  if (!(await waitForBookingPageReady(page, 8_000))) {
     logStep("Booking page is not active yet; starting/continuing login flow.");
     await completeLoginAndOpenBooking(page, context);
   } else {
@@ -671,6 +692,10 @@ async function prepareBookingPage(page, context = page.context()) {
 async function openTennisBooking(page) {
   logStep(`openTennisBooking on ${page.url()}.`);
   await page.waitForLoadState("domcontentloaded");
+
+  if (isFacilityBookingUrl(page.url())) {
+    return;
+  }
 
   const tennisLink = page.getByRole("link", { name: /SCRC Tennis Courts/i }).first();
   const tennisButton = page.getByRole("button", { name: /SCRC Tennis Courts/i }).first();
@@ -691,14 +716,37 @@ async function openTennisBooking(page) {
     return;
   }
 
-  if (page.url().startsWith(HOME_URL)) {
+  if (isExactUrl(page.url(), HOME_URL)) {
     logStep("At UCLA Rec home; navigating to booking URL.");
     await page.goto(BOOKING_URL, { waitUntil: "domcontentloaded" });
   }
 }
 
-async function isOnBookingPage(page) {
-  const urlLooksLikeFacilityBooking = /\/booking\/[0-9a-f-]{20,}/i.test(page.url());
+function isFacilityBookingUrl(url) {
+  return /\/booking\/[0-9a-f-]{20,}/i.test(url);
+}
+
+function isExactUrl(actualUrl, expectedUrl) {
+  return actualUrl.replace(/\/+$/, "") === expectedUrl.replace(/\/+$/, "");
+}
+
+async function waitForBookingPageReady(page, timeout = 8_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await isOnBookingPage(page, { log: false })) {
+      await isOnBookingPage(page);
+      return true;
+    }
+
+    await page.waitForTimeout(250);
+  }
+
+  await isOnBookingPage(page);
+  return false;
+}
+
+async function isOnBookingPage(page, { log = true } = {}) {
+  const urlLooksLikeFacilityBooking = isFacilityBookingUrl(page.url());
   const dateButtons = page.locator("button.single-date-select-button");
   const courtTabs = page
     .locator('button[role="tab"]')
@@ -712,9 +760,11 @@ async function isOnBookingPage(page) {
   const hasVisibleCourt = await firstVisibleLocator(courtTabs, 250).then(Boolean).catch(() => false);
 
   const ready = urlLooksLikeFacilityBooking && hasVisibleDate && hasVisibleCourt;
-  logStep(
-    `Booking page readiness: url=${urlLooksLikeFacilityBooking}, dates=${dateCount}, courts=${courtCount}, bookButtons=${slotCount}, ready=${ready}.`,
-  );
+  if (log) {
+    logStep(
+      `Booking page readiness: url=${urlLooksLikeFacilityBooking}, dates=${dateCount}, courts=${courtCount}, bookButtons=${slotCount}, ready=${ready}.`,
+    );
+  }
 
   return ready;
 }
@@ -912,23 +962,45 @@ async function findSlotCard(page, timeValue) {
   return heading.locator("xpath=ancestor::*[.//button or .//a or .//input][1]");
 }
 
-async function getBookNowControl(slotCard) {
+async function getBookNowControl(slotCard, timeValue) {
   const button = slotCard.getByRole("button", { name: /Book Now/i }).first();
-  if (await waitForVisible(button, 250).catch(() => false)) {
+  if (
+    (await waitForVisible(button, 250).catch(() => false)) &&
+    (await controlMatchesSlot(button, timeValue))
+  ) {
     return button;
   }
 
   const link = slotCard.getByRole("link", { name: /Book Now/i }).first();
-  if (await waitForVisible(link, 250).catch(() => false)) {
+  if (
+    (await waitForVisible(link, 250).catch(() => false)) &&
+    (await controlMatchesSlot(link, timeValue))
+  ) {
     return link;
   }
 
   const input = slotCard.locator('input[value*="Book Now" i]').first();
-  if (await waitForVisible(input, 250).catch(() => false)) {
+  if (
+    (await waitForVisible(input, 250).catch(() => false)) &&
+    (await controlMatchesSlot(input, timeValue))
+  ) {
     return input;
   }
 
   return null;
+}
+
+async function controlMatchesSlot(control, timeValue) {
+  const label = buildTimeLabel(timeValue);
+  return control
+    .evaluate(
+      (element, expectedLabel) =>
+        element.getAttribute("data-slot-text") === expectedLabel ||
+        (element.getAttribute("aria-label") ?? "").includes(expectedLabel) ||
+        (element.getAttribute("value") ?? "").includes(expectedLabel),
+      label,
+    )
+    .catch(() => false);
 }
 
 async function getBookNowControlForSlot(page, { dateValue, timeValue, court }) {
@@ -997,7 +1069,7 @@ async function tryCourtsOnPage(page, { dateValue, timeValue, eligibleCourts, dry
       continue;
     }
 
-    const bookNow = await getBookNowControl(slotCard);
+    const bookNow = await getBookNowControl(slotCard, timeValue);
     if (!bookNow) {
       logStep(`Slot found on SCRC - ${court}, but Book Now is not available.`);
       continue;
@@ -1040,14 +1112,17 @@ async function verifyBookingResult(page) {
   }
 }
 
-async function waitUntilReleaseWindow(releaseDate) {
+async function waitUntilLoginWindow(releaseDate) {
   const loginAt = new Date(releaseDate.getTime() - OPEN_SOON_LEAD_MS);
-  const pollAt = new Date(releaseDate.getTime() - POLL_LEAD_MS);
 
   if (Date.now() < loginAt.getTime()) {
-    logStep(`Waiting until ${loginAt.toLocaleString()} to open the booking session.`);
+    logStep(`Waiting until ${loginAt.toLocaleString()} before opening Chromium and logging in.`);
     await sleepUntil(loginAt);
   }
+}
+
+async function waitUntilReleaseWindow(releaseDate) {
+  const pollAt = new Date(releaseDate.getTime() - POLL_LEAD_MS);
 
   if (Date.now() < pollAt.getTime()) {
     logStep(`Booking should release at ${releaseDate.toLocaleString()}; polling starts shortly before.`);
@@ -1055,9 +1130,9 @@ async function waitUntilReleaseWindow(releaseDate) {
   }
 }
 
-async function pollCourtsUntilBooked(context, { dateValue, timeValue, eligibleCourts, dryRun }) {
-  logStep(`Opening ${eligibleCourts.length} page(s) for polling: ${eligibleCourts.map((court) => `SCRC - ${court}`).join(", ")}.`);
-  const pages = await Promise.all(
+async function setupPollingPages(context, { dateValue, eligibleCourts }) {
+  logStep(`Opening ${eligibleCourts.length} warm polling page(s): ${eligibleCourts.map((court) => `SCRC - ${court}`).join(", ")}.`);
+  return Promise.all(
     eligibleCourts.map(async (court) => {
       const page = await context.newPage();
       logStep(`Polling setup for SCRC - ${court}.`);
@@ -1067,15 +1142,28 @@ async function pollCourtsUntilBooked(context, { dateValue, timeValue, eligibleCo
       return { page, court };
     }),
   );
+}
+
+async function pollCourtsUntilBooked(context, { dateValue, timeValue, eligibleCourts, dryRun, pages }) {
+  const pollingPages =
+    pages ??
+    (await setupPollingPages(context, {
+      dateValue,
+      eligibleCourts,
+    }));
 
   const deadline = Date.now() + POLL_TIMEOUT_MS;
   while (Date.now() < deadline) {
     logStep("Polling all court pages for Book Now.");
     const attempts = await Promise.all(
-      pages.map(async ({ page, court }) => {
+      pollingPages.map(async ({ page, court }) => {
         logStep(`Refreshing SCRC - ${court} polling page.`);
         await page.reload({ waitUntil: "domcontentloaded" }).catch(() => {});
-        await openTennisBooking(page);
+        if (!(await waitForBookingPageReady(page, 8_000))) {
+          logStep(`SCRC - ${court} polling page is not ready after refresh; reopening booking page.`);
+          await prepareBookingPage(page);
+        }
+        logStep(`Refresh resets the date tab; reselecting ${dateValue} on SCRC - ${court}.`);
         await selectDate(page, dateValue);
         await selectCourt(page, court);
         const directBookNow = await getBookNowControlForSlot(page, { dateValue, timeValue, court });
@@ -1083,7 +1171,7 @@ async function pollCourtsUntilBooked(context, { dateValue, timeValue, eligibleCo
 
         const slotCard = await findSlotCard(page, timeValue);
         if (!slotCard) return null;
-        const bookNow = await getBookNowControl(slotCard);
+        const bookNow = await getBookNowControl(slotCard, timeValue);
         return bookNow ? { page, court, bookNow } : null;
       }),
     );

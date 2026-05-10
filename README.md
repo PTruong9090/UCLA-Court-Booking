@@ -85,7 +85,7 @@ Eligible courts are configured as:
 - Weekday court 5: 13:00 through 15:00
 - Weekday court 6: 08:00 through 15:00
 
-For the last visible booking day, the script can wait for the release window. It opens the session about 5 minutes before release, starts polling shortly before the target time, and checks eligible courts until it finds a matching `Book Now` button or times out.
+For the last visible booking day, the script waits before opening Chromium if the requested time has not released yet. It opens the session about 5 minutes before release, starts polling shortly before the target time, and checks eligible courts until it finds a matching `Book Now` button or times out.
 
 ## Saved Files
 

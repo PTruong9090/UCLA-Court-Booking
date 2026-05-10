@@ -8,6 +8,7 @@ import {
   isSlotStart,
   parseCliDate,
   parseCliTime,
+  releasePlanForSelection,
   releaseDateForLastVisibleDay,
   timeToMinutes,
   validTimeOptionsForDate,
@@ -58,6 +59,29 @@ test("last visible day releases from current day at requested time", () => {
   assert.equal(release.getUTCDate(), 9);
   assert.equal(release.getUTCHours(), 22);
   assert.equal(release.getUTCMinutes(), 0);
+});
+
+test("release plan waits before opening browser for unreleased last-window slots", () => {
+  const plan = releasePlanForSelection(
+    "2026-05-12",
+    "18:00",
+    { year: 2026, month: 5, day: 9 },
+    new Date("2026-05-09T17:30:00-07:00"),
+  );
+
+  assert.equal(plan.isLastWindowDay, true);
+  assert.equal(plan.shouldWaitForRelease, true);
+  assert.equal(plan.releaseDate.toISOString(), "2026-05-10T01:00:00.000Z");
+
+  const earlierDatePlan = releasePlanForSelection(
+    "2026-05-11",
+    "18:00",
+    { year: 2026, month: 5, day: 9 },
+    new Date("2026-05-09T17:30:00-07:00"),
+  );
+
+  assert.equal(earlierDatePlan.isLastWindowDay, false);
+  assert.equal(earlierDatePlan.shouldWaitForRelease, false);
 });
 
 test("interactive booking window shows today plus three days", () => {
