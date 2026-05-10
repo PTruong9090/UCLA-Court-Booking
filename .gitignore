@@ -1,0 +1,5 @@
+node_modules/
+artifacts/
+.env
+auth/*.json
+!auth/.gitkeep

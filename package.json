@@ -1,0 +1,16 @@
+{
+  "name": "ucla-court-booking",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CLI automation for booking UCLA SCRC tennis courts.",
+  "scripts": {
+    "login": "node book.js login",
+    "book": "node book.js book",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "playwright": "^1.49.1"
+  },
+  "devDependencies": {}
+}
